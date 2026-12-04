@@ -187,23 +187,30 @@ export class GradientPatternNode extends PatternNode {
 
     constructor(
         token: Token,
-        public gradientId: string,
+        public gradientId: string | undefined,
         public cardinal: Cardinal | "radial" | "light" = new Cardinal()
     ) {
         super(token);
     }
 
     prepare() {
+        super.prepare();
+
         this.radial = this.cardinal === "radial" || this.cardinal === "light";
         if (this.radial) this.radialOrigin = this.cardinal === "light" ? "placement" : "center";
         this.lastContext = undefined;
     }
 
     getPermutation(block: BlockUnit, context: patternContext) {
-        const gradient = context.session.getGradient(this.gradientId);
-        if (!gradient) return undefined;
+        const storedGradient = this.gradientId ? context.session.getGradient(this.gradientId) : undefined;
 
-        const patternLength = gradient.patterns.length;
+        const patterns = this.nodes.length ? this.nodes : storedGradient?.patterns.map((pattern) => pattern.getRootNode());
+
+        const dither = this.nodes.length ? 1.0 : storedGradient?.dither;
+
+        if (!patterns?.length || dither == undefined) return undefined;
+
+        const patternLength = patterns.length;
         let index = 0;
         if (this.radial) {
             let center = context.getCenter(block.location);
@@ -219,7 +226,7 @@ export class GradientPatternNode extends PatternNode {
                 maxLength = point.distanceTo(new Vector(farthestX, farthestY, farthestZ));
                 center = point;
             }
-            index = Math.floor((center.distanceTo(block.location) / maxLength) * (patternLength - gradient.dither) + Math.random() * gradient.dither);
+            index = Math.floor((center.distanceTo(block.location) / maxLength) * (patternLength - dither) + Math.random() * dither);
         } else {
             if (this.lastContext !== context) {
                 this.updateCardinalDirectionParams(context.session.player);
@@ -227,9 +234,9 @@ export class GradientPatternNode extends PatternNode {
             }
             const unitCoords = Vector.sub(block.location, context.range[0]).div(context.range[1].sub(context.range[0]).max([1, 1, 1]));
             const direction = this.invertCoords ? 1.0 - unitCoords[this.axis] : unitCoords[this.axis];
-            index = Math.floor(direction * (patternLength - gradient.dither) + Math.random() * gradient.dither);
+            index = Math.floor(direction * (patternLength - dither) + Math.random() * dither);
         }
-        return gradient.patterns[Math.min(Math.max(index, 0), patternLength - 1)].getRootNode().getPermutation(block, context);
+        return patterns[Math.min(Math.max(index, 0), patternLength - 1)].getPermutation(block, context);
     }
 
     private updateCardinalDirectionParams(player: Player) {
@@ -242,7 +249,14 @@ export class GradientPatternNode extends PatternNode {
     }
 
     toJSON() {
-        return { type: "gradient", settings: { gradientId: this.gradientId, cardinal: this.cardinal } };
+        return {
+            type: "gradient",
+            settings: {
+                gradientId: this.gradientId,
+                cardinal: this.cardinal,
+            },
+            children: this.nodes.length ? this.nodes.map((node) => node.toJSON()) : undefined,
+        };
     }
 }
 
