@@ -11,6 +11,9 @@ import { ConfigContext } from "./ui/types.js";
 import config from "config.js";
 import { Database } from "library/@types/classes/databaseBuilder.js";
 import { LoftShape } from "./shapes/loft.js";
+import { SphereShape } from "./shapes/sphere.js";
+import { CuboidShape } from "./shapes/cuboid.js";
+import { CylinderShape } from "./shapes/cylinder.js";
 import { EventEmitter } from "library/classes/eventEmitter.js";
 
 const playerSessions: Map<string, PlayerSession> = new Map();
@@ -489,8 +492,10 @@ export class PlayerSession extends EventEmitter<{ gradientListUpdated: [list: st
 
     private drawSelectionLine(markers: VectorSet) {
         // Mark the center of the entire selection.
-        if (!this.selection.isEmpty && this.selection.getShape()) {
-            const [min, max] = this.selection.getRange();
+        const selectionShape = this.selection.isEmpty ? undefined : this.selection.getShape();
+        if (selectionShape) {
+            const [shape, loc] = selectionShape;
+            const [min, max] = shape.getRegion(loc);
             const center = min.lerp(max, 0.5).offset(0.5, 0.5, 0.5);
 
             if (!markers.has(center)) {
@@ -504,6 +509,14 @@ export class PlayerSession extends EventEmitter<{ gradientListUpdated: [list: st
         }
 
         const points = this.selection.points.filter((point) => point).map((point) => point.offset(0.5, 0.5, 0.5));
+        // Cylinders use three geometric red centers and three axes instead of
+        // the pos1-to-pos2 line. The orange/blue block corners still show both positions.
+        if (this.selection.visible && selectionShape?.[0] instanceof CylinderShape) {
+            const [shape, loc] = selectionShape;
+            const [min, max] = shape.getRegion(loc);
+            this.drawCylinderSelectionMarkers(min, max, points, markers);
+            return;
+        }
         for (const point of points) {
             if (markers.has(point)) continue;
             try {
@@ -513,19 +526,116 @@ export class PlayerSession extends EventEmitter<{ gradientListUpdated: [list: st
                 // The selection point may be outside the loaded chunks.
             }
         }
+        // Convex selections only need the initial connecting segment. Once
+        // there are two secondary points, keep the points and hull, not the lines.
+        if (this.selection.mode === "convex" && points.length >= 3) return;
+
+        // These shapes have complete geometric lines instead of an additional
+        // pos1-to-pos2 segment. Position markers above are still preserved.
+        if (this.selection.visible && selectionShape) {
+            const [shape, loc] = selectionShape;
+            if (shape instanceof SphereShape || shape instanceof CuboidShape) {
+                const [min, max] = shape.getRegion(loc);
+                this.drawSelectionDiagonals(min, max, shape instanceof SphereShape, points, markers);
+                return;
+            }
+        }
         if (points.length < 2) return;
 
-        // Increase the spacing for long selections, while always drawing every segment endpoint.
+        // Keep short lines dense and gradually space out longer lines.
         const lengths = points.slice(1).map((point, index) => points[index].distanceTo(point));
-        const spacing = Math.max(0.5, lengths.reduce((total, length) => total + length, 0) / 255);
+        const budgetSpacing = lengths.reduce((total, length) => total + length, 0) / 255;
         for (let index = 0; index < lengths.length; index++) {
             const start = points[index];
             const end = points[index + 1];
-            const steps = Math.ceil(lengths[index] / spacing);
+            const length = lengths[index];
+            if (!Number.isFinite(length) || length <= 0) continue;
+            const span = Math.max(Math.abs(end.x - start.x), Math.abs(end.y - start.y), Math.abs(end.z - start.z));
+            const spacing = Math.max(1, span / 10, budgetSpacing);
             // Red center markers already cover the segment endpoints.
-            for (let i = 1; i < steps; i++) {
-                const point = start.lerp(end, i / steps);
+            for (let distance = spacing; distance < length - 0.00001; distance += spacing) {
+                const point = start.lerp(end, distance / length);
                 if (markers.has(point)) continue;
+                try {
+                    this.player.spawnParticle("wedit:debug_yellow", point);
+                } catch {
+                    // A point on the line may be outside the loaded chunks.
+                }
+            }
+        }
+    }
+
+    /** Draw sparse lines from the center to the boundary, without duplicating red markers or outer corners. */
+    private drawSelectionDiagonals(min: Vector, max: Vector, spherical: boolean, points: Vector[], markers: VectorSet) {
+        const outerMax = max.offset(1, 1, 1);
+        const center = min.lerp(outerMax, 0.5);
+        const ends: Vector[] = [];
+
+        if (spherical) {
+            // Three full diameters, each split into two halves at the red center.
+            ends.push(
+                new Vector(min.x, center.y, center.z),
+                new Vector(outerMax.x, center.y, center.z),
+                new Vector(center.x, min.y, center.z),
+                new Vector(center.x, outerMax.y, center.z),
+                new Vector(center.x, center.y, min.z),
+                new Vector(center.x, center.y, outerMax.z)
+            );
+        } else {
+            // Collapse one-block axes to the center plane, rather than drawing
+            // nearly overlapping diagonals on both sides of a flat selection.
+            // Three active axes: 4 diagonals; two: 2; one: 1; zero: none.
+            const xs = min.x === max.x ? [center.x] : [min.x, outerMax.x];
+            const ys = min.y === max.y ? [center.y] : [min.y, outerMax.y];
+            const zs = min.z === max.z ? [center.z] : [min.z, outerMax.z];
+            for (const x of xs) {
+                for (const y of ys) {
+                    for (const z of zs) {
+                        ends.push(new Vector(x, y, z));
+                    }
+                }
+            }
+        }
+
+        this.drawSelectionHalfLines(center, ends, points, markers);
+    }
+
+    private drawCylinderSelectionMarkers(min: Vector, max: Vector, points: Vector[], markers: VectorSet) {
+        // getRegion returns inclusive block bounds; the outline sits on the
+        // outside faces, with its X/Z center at the middle of the center block.
+        const outerMax = max.offset(1, 1, 1);
+        const center = min.lerp(outerMax, 0.5);
+        const bottom = new Vector(center.x, min.y, center.z);
+        const top = new Vector(center.x, outerMax.y, center.z);
+        for (const point of [bottom, top]) {
+            if (markers.has(point)) continue;
+            try {
+                this.player.spawnParticle("wedit:debug_red", point);
+                markers.add(point);
+            } catch {
+                // A center may be outside the loaded chunks.
+            }
+        }
+        this.drawSelectionHalfLines(
+            center,
+            [bottom, top, new Vector(min.x, center.y, center.z), new Vector(outerMax.x, center.y, center.z), new Vector(center.x, center.y, min.z), new Vector(center.x, center.y, outerMax.z)],
+            points,
+            markers
+        );
+    }
+
+    private drawSelectionHalfLines(center: Vector, ends: Vector[], points: Vector[], markers: VectorSet) {
+        for (const end of ends) {
+            const length = center.distanceTo(end);
+            if (!Number.isFinite(length) || length <= 0) continue;
+            // Use the full line's width along its longest axis, not the diagonal length.
+            // Up to 10 blocks: one particle per block; wider lines get progressively sparser.
+            const span = 2 * Math.max(Math.abs(end.x - center.x), Math.abs(end.y - center.y), Math.abs(end.z - center.z));
+            const spacing = Math.max(1, span / 10, length / 32);
+            for (let distance = spacing; distance < length - 0.00001; distance += spacing) {
+                const point = center.lerp(end, distance / length);
+                // Leave the red center, pos1/pos2 and colored block corners unobscured.
+                if (markers.has(point) || points.some((position) => point.distanceTo(position) < 0.75)) continue;
                 try {
                     this.player.spawnParticle("wedit:debug_yellow", point);
                 } catch {
@@ -603,7 +713,12 @@ export class PlayerSession extends EventEmitter<{ gradientListUpdated: [list: st
         if (this.speedMode) this.updateSpeed();
 
         const visible = this.selection.visible;
-        if (visible && this.loft) this.lazyLoftDraw(() => this.loft.draw(this.player, Vector.ZERO, visible === "local"));
+        if (visible && this.loft) {
+            this.lazyLoftDraw(() => {
+                this.loft.outlineParticle = this.selectionInfo ? "wedit:debug_pink" : "wedit:selection_draw";
+                this.loft.draw(this.player, Vector.ZERO, visible === "local");
+            });
+        }
         if (!visible && !this.selectionInfo) return;
 
         this.lazySelectionDraw(() => {
