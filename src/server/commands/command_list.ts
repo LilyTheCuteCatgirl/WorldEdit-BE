@@ -83,6 +83,7 @@ import "./region/curve.js";
 import "./region/rope.js";
 import "./region/path.js";
 import "./region/center.js";
+import "./region/corners.js";
 import "./region/outlines.js";
 import "./region/naturalize.js";
 
